@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Abitti CSV/XLSX FAST API grades + notes import/export
 // @namespace    https://chat.openai.com/
-// @version      27.0-native-annotations
+// @version      28.0-quote-annotations
 // @description  Fast Abitti CSV/XLSX import using Abitti APIs. Imports grades, notes and native annotations, exports CSV with LaTeX, and returns completed grading in bulk.
 // @match        https://oma.abitti.fi/school/grading/*
 // @run-at       document-idle
@@ -215,6 +215,7 @@
       seen.add(studentId);
       records.push({
         studentId, grade, note,
+        exportedAnswer: annotationCol >= 0 && gradeCol === 2 ? String(cells[1] ?? '') : null,
         annotations: annotationCol < 0 ? '' : cleaned[annotationCol] || '',
         reference: referenceCol < 0 ? null : String(cells[referenceCol] ?? ''),
         attachments: attachmentCol < 0 ? null : String(cells[attachmentCol] ?? '')
@@ -699,7 +700,23 @@
       attachments.push({attachmentIndex: attachments.length, latex, ...(latex === null ? {src, alt: img.getAttribute('alt') || ''} : {})});
       img.replaceWith(document.createTextNode('\uFFFC'));
     }
-    return {text: template.content.textContent || '', attachments};
+    // Build a readable matching stream and map its UTF-16 units to native offsets.
+    let text = '', readable = '', offsets = [];
+    function append(value, native) {
+      for (let i = 0; i < value.length; i++) {
+        offsets.push(native ? text.length : null);
+        readable += value[i];
+        if (native) text += value[i];
+      }
+    }
+    function walk(node) {
+      if (node.nodeType === 3) { append(node.nodeValue || '', true); return; }
+      if (node.nodeType === 1 && node.tagName === 'BR') { append('\n', false); return; }
+      for (const child of node.childNodes) walk(child);
+      if (node.nodeType === 1 && /^(P|DIV|LI|BLOCKQUOTE|H[1-6])$/.test(node.tagName)) append('\n', false);
+    }
+    walk(template.content);
+    return {text, attachments, readable, offsets};
   }
 
   function existingAnnotations(answer) {
@@ -734,17 +751,75 @@
     if (!response.ok || response.redirected) throw new Error(`Metadata API HTTP ${response.status}`);
   }
 
+  // Match whitespace-normalized text, retaining native offsets.
+  // Never guess which occurrence is meant, or silently span an image.
+  function normalizeMapped(value, offsets) {
+    let text = '', map = [];
+    for (let i = 0; i < value.length; i++) {
+      const whitespace = /\s/u.test(value[i]);
+      if (whitespace && text.endsWith(' ')) {
+        if (offsets[i] !== null) map[map.length - 1].end = offsets[i];
+      } else {
+        text += whitespace ? ' ' : value[i];
+        map.push({start: offsets[i], end: offsets[i]});
+      }
+    }
+    return {text, map};
+  }
+
+  function selectOccurrence(matches, occurrence, label) {
+    if (!matches.length) throw new Error(label + ' not found');
+    if (occurrence !== undefined) {
+      if (!Number.isInteger(occurrence) || occurrence < 1 || occurrence > matches.length) throw new Error('Invalid occurrence for ' + label);
+      return matches[occurrence - 1];
+    }
+    if (matches.length !== 1) throw new Error('Ambiguous ' + label + ': specify occurrence (1-based)');
+    return matches[0];
+  }
+
+  function convertAnnotation(a, ref) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) throw new Error('Invalid annotation object');
+    const hasQuote = Object.prototype.hasOwnProperty.call(a, 'quote');
+    const hasLatex = Object.prototype.hasOwnProperty.call(a, 'latex');
+    if (!hasQuote && !hasLatex) return a;
+    if (hasQuote && hasLatex || a.type !== undefined) throw new Error('Use exactly one annotation format');
+    if (hasLatex) {
+      if (typeof a.latex !== 'string' || !a.latex.trim()) throw new Error('LaTeX must be nonempty');
+      const matches = ref.attachments.filter(item => item.latex === a.latex);
+      const item = selectOccurrence(matches, a.occurrence, 'LaTeX formula');
+      return {type:'rect', attachmentIndex:item.attachmentIndex, x:0, y:0, width:1, height:1, message:a.message};
+    }
+    if (typeof a.quote !== 'string' || !a.quote.trim() || a.quote.includes('\uFFFC')) throw new Error('Quote must contain ordinary text; use latex for formulas');
+    // Normalize both sides consistently so occurrence numbering includes NBSP
+    // and ordinary-space variants in document order.
+    const normalized = normalizeMapped(ref.readable, ref.offsets);
+    const quote = a.quote.replace(/\s+/gu, ' ').trim();
+    const matches = [];
+    for (let pos = normalized.text.indexOf(quote); pos !== -1; pos = normalized.text.indexOf(quote, pos + 1)) {
+      const selected = normalized.map.slice(pos, pos + quote.length);
+      const native = selected.flatMap(x => [x.start, x.end]).filter(x => x !== null);
+      if (!native.length) continue;
+      const startIndex = native[0], end = native[native.length - 1] + 1;
+      if (ref.text.slice(startIndex, end).includes('\uFFFC')) continue;
+      matches.push({startIndex, length:end - startIndex});
+    }
+    const match = selectOccurrence(matches, a.occurrence, 'quotation');
+    return {type:'text', ...match, message:a.message};
+  }
+
   function prepareAnnotations(record, answer) {
     const incoming = JSON.parse(record.annotations);
     if (!Array.isArray(incoming)) throw new Error('Annotations must be a JSON array');
     if (!incoming.length) return null;
     const ref = annotationReference(answer);
+    if (record.exportedAnswer != null && record.reference == null && record.exportedAnswer.replace(/\r\n?/g, '\n') !== getAnswerTextFromAnswer(answer).replace(/\r\n?/g, '\n')) throw new Error('Exported answer differs from current answer');
     if (record.reference !== null && record.reference !== ref.text) throw new Error('Annotation reference differs from current answer');
     if (record.attachments !== null && JSON.stringify(JSON.parse(record.attachments)) !== JSON.stringify(ref.attachments)) throw new Error('Attachment reference differs from current answer');
     const merged = [...existingAnnotations(answer)];
     const keys = new Set(merged.map(annotationKey));
     let added = 0;
-    for (const a of incoming) {
+    for (const item of incoming) {
+      const a = convertAnnotation(item, ref);
       validateAnnotation(a, ref);
       const key = annotationKey(a);
       if (!keys.has(key)) { keys.add(key); merged.push(a); added++; }
@@ -1183,7 +1258,7 @@
         'student_id',
         answerHeader,
         'grade',
-        'notes', 'annotations', 'annotation_text', 'attachments'
+        'notes', 'annotations'
       ]
     ];
 
@@ -1230,7 +1305,6 @@
               String(question).trim()
           );
 
-      const ref = annotationReference(answer);
       const annotations = existingAnnotations(answer);
       rows.push([
         studentId,
@@ -1243,9 +1317,7 @@
         getCommentFromAnswer(
           answer
         ),
-        annotations.length ? JSON.stringify(annotations) : '',
-        ref.text,
-        JSON.stringify(ref.attachments)
+        annotations.length ? JSON.stringify(annotations) : ''
       ]);
     }
 
