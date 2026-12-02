@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Abitti CSV/XLSX FAST API grades + notes import/export
 // @namespace    https://chat.openai.com/
-// @version      28.0-quote-annotations
+// @version      28.1-annotation-import-fixes
 // @description  Fast Abitti CSV/XLSX import using Abitti APIs. Imports grades, notes and native annotations, exports CSV with LaTeX, and returns completed grading in bulk.
 // @match        https://oma.abitti.fi/school/grading/*
 // @run-at       document-idle
@@ -807,24 +807,38 @@
     return {type:'text', ...match, message:a.message};
   }
 
+  function normalizeAnswerForComparison(value) {
+    // Whitespace only: never normalize wording, punctuation or LaTeX commands.
+    // Preserve whitespace inside math spans when comparing answer snapshots.
+    return String(value ?? '').split(/(\$[^$]*\$)/g).map((part, i) =>
+      i % 2 ? part : part.replace(/\s+/gu, ' ')
+    ).join('').trim();
+  }
+
   function prepareAnnotations(record, answer) {
     const incoming = JSON.parse(record.annotations);
     if (!Array.isArray(incoming)) throw new Error('Annotations must be a JSON array');
     if (!incoming.length) return null;
     const ref = annotationReference(answer);
-    if (record.exportedAnswer != null && record.reference == null && record.exportedAnswer.replace(/\r\n?/g, '\n') !== getAnswerTextFromAnswer(answer).replace(/\r\n?/g, '\n')) throw new Error('Exported answer differs from current answer');
+    if (record.exportedAnswer != null && record.reference == null && normalizeAnswerForComparison(record.exportedAnswer) !== normalizeAnswerForComparison(getAnswerTextFromAnswer(answer))) throw new Error('Exported answer differs from current answer');
     if (record.reference !== null && record.reference !== ref.text) throw new Error('Annotation reference differs from current answer');
     if (record.attachments !== null && JSON.stringify(JSON.parse(record.attachments)) !== JSON.stringify(ref.attachments)) throw new Error('Attachment reference differs from current answer');
     const merged = [...existingAnnotations(answer)];
     const keys = new Set(merged.map(annotationKey));
-    let added = 0;
-    for (const item of incoming) {
-      const a = convertAnnotation(item, ref);
-      validateAnnotation(a, ref);
-      const key = annotationKey(a);
-      if (!keys.has(key)) { keys.add(key); merged.push(a); added++; }
+    let added = 0, duplicates = 0;
+    const errors = [];
+    for (const [index, item] of incoming.entries()) {
+      try {
+        const a = convertAnnotation(item, ref);
+        validateAnnotation(a, ref);
+        const key = annotationKey(a);
+        if (!keys.has(key)) { keys.add(key); merged.push(a); added++; }
+        else duplicates++;
+      } catch (e) {
+        errors.push({index: index + 1, annotation: item, error: e.message});
+      }
     }
-    return added ? {merged, added} : null;
+    return {merged, added, duplicates, errors};
   }
 
   async function verifyAnnotations(examId, expected) {
@@ -903,6 +917,7 @@
       failedGrades: [],
       failedNotes: [],
       annotations: 0,
+      annotationDuplicates: 0,
       failedAnnotations: []
     };
     const expectedAnnotations = new Map();
@@ -969,12 +984,20 @@
             try {
               const prepared = prepareAnnotations(record, apiItem.answer);
               if (prepared) {
-                await saveAnnotations(apiItem.answerId, apiItem.answer, prepared.merged);
-                expectedAnnotations.set(apiItem.answerId, prepared.merged);
-                stats.annotations += prepared.added;
+                stats.annotationDuplicates += prepared.duplicates;
+                for (const failure of prepared.errors) {
+                  stats.failedAnnotations.push(`${record.studentId}, annotation #${failure.index}: ${failure.error}`);
+                  console.warn('[Koexport] Annotation rejected:', {studentId:record.studentId, answerId:apiItem.answerId, question, ...failure});
+                }
+                if (prepared.added && !stopRequested && currentExamId() === examId && getActiveQuestion() === question) {
+                  await saveAnnotations(apiItem.answerId, apiItem.answer, prepared.merged);
+                  expectedAnnotations.set(apiItem.answerId, prepared.merged);
+                  stats.annotations += prepared.added;
+                }
               }
             } catch (e) {
               stats.failedAnnotations.push(`${record.studentId}: ${e.message}`);
+              console.warn('[Koexport] Annotation row rejected or save failed:', {studentId:record.studentId, answerId:apiItem.answerId, question, error:e.message});
             }
           }
 
@@ -1101,6 +1124,8 @@
         `Grades saved: ${stats.grades}\n` +
         `Notes saved: ${stats.notes}\n` +
         `New annotations submitted: ${stats.annotations}\n` +
+        `Duplicate annotations skipped: ${stats.annotationDuplicates}\n` +
+        `Annotation errors: ${stats.failedAnnotations.length}\n` +
         (stats.failedAnnotations.length ? `Annotation errors: ${stats.failedAnnotations.join('; ')}\n` : '') +
         annotationVerification + '\n' +
         (
